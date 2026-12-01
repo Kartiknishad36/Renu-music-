@@ -2,15 +2,11 @@ import asyncio
 import os
 import re
 from typing import Union
+
 import yt_dlp
 from pyrogram.enums import MessageEntityType
 from pyrogram.types import Message
 from py_yt import VideosSearch, Playlist
-import aiohttp
-
-API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.site")
-
-API_KEY = os.environ.get("SHRUTI_API_KEY", "YOUR_API_KEY")
 
 DOWNLOAD_DIR = "downloads"
 
@@ -20,12 +16,14 @@ def _find_cookiefile() -> str:
     env = os.environ.get("COOKIES_PATH") or os.environ.get("YOUTUBE_COOKIES") or ""
     if env.strip():
         candidates.append(os.path.abspath(os.path.expanduser(env.strip())))
-    candidates.extend([
-        os.path.abspath("cookies/Nand.txt"),
-        os.path.abspath("cookies/cookies.txt"),
-        os.path.abspath("cookies.txt"),
-        os.path.abspath("youtube_cookies.txt"),
-    ])
+    candidates.extend(
+        [
+            os.path.abspath("cookies/Nand.txt"),
+            os.path.abspath("cookies/cookies.txt"),
+            os.path.abspath("cookies.txt"),
+            os.path.abspath("youtube_cookies.txt"),
+        ]
+    )
     for path in candidates:
         if path and os.path.isfile(path) and os.path.getsize(path) > 50:
             return path
@@ -51,6 +49,9 @@ def _ydl_opts(extra=None):
             }
         },
     }
+    proxy = os.environ.get("YTDLP_PROXY") or os.environ.get("HTTP_PROXY") or ""
+    if proxy.strip():
+        opts["proxy"] = proxy.strip()
     if COOKIEFILE:
         opts["cookiefile"] = COOKIEFILE
     if extra:
@@ -59,44 +60,57 @@ def _ydl_opts(extra=None):
 
 
 async def _ytdlp_download(link: str, audio: bool = True) -> str:
-    video_id = link.split("v=")[-1].split("&")[0] if "v=" in link else link
+    video_id = link.split("v=")[-1].split("&")[0] if "v=" in str(link) else str(link)
+    video_id = re.sub(r"[^\w-]", "", video_id)[:20] or "track"
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     url = link if "http" in str(link) else f"https://www.youtube.com/watch?v={video_id}"
+
     if audio:
         outtmpl = os.path.join(DOWNLOAD_DIR, f"{video_id}.%(ext)s")
         extra = {
             "format": "bestaudio/best",
             "outtmpl": outtmpl,
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }],
+            "noplaylist": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
         }
-        expected = os.path.join(DOWNLOAD_DIR, f"{video_id}.mp3")
     else:
         outtmpl = os.path.join(DOWNLOAD_DIR, f"{video_id}.%(ext)s")
-        extra = {"format": "best[height<=720]/best", "outtmpl": outtmpl}
-        expected = None
+        extra = {
+            "format": "best[height<=720]/best",
+            "outtmpl": outtmpl,
+            "noplaylist": True,
+        }
 
     def _run():
         with yt_dlp.YoutubeDL(_ydl_opts(extra)) as ydl:
             info = ydl.extract_info(url, download=True)
-            if expected and os.path.isfile(expected):
-                return expected
-            if info:
-                fn = ydl.prepare_filename(info)
-                base, _ = os.path.splitext(fn)
-                for ext in ("mp3", "m4a", "webm", "mp4", "mkv"):
-                    cand = base + "." + ext
-                    if os.path.isfile(cand):
+            vid = (info or {}).get("id") or video_id
+            if audio:
+                for ext in ("mp3", "m4a", "webm", "opus", "ogg"):
+                    cand = os.path.join(DOWNLOAD_DIR, f"{vid}.{ext}")
+                    if os.path.isfile(cand) and os.path.getsize(cand) > 1024:
                         return cand
-                if os.path.isfile(fn):
-                    return fn
+            else:
+                for ext in ("mp4", "mkv", "webm"):
+                    cand = os.path.join(DOWNLOAD_DIR, f"{vid}.{ext}")
+                    if os.path.isfile(cand) and os.path.getsize(cand) > 1024:
+                        return cand
+            # any matching new file
+            for name in os.listdir(DOWNLOAD_DIR):
+                if name.startswith(str(vid)) and os.path.getsize(
+                    os.path.join(DOWNLOAD_DIR, name)
+                ) > 1024:
+                    return os.path.join(DOWNLOAD_DIR, name)
             return None
 
     try:
-        return await asyncio.get_event_loop().run_in_executor(None, _run)
+        return await asyncio.wait_for(asyncio.to_thread(_run), timeout=300 if audio else 600)
     except Exception as e:
         print(f"[youtube] yt-dlp fail: {e}")
         return None
@@ -123,17 +137,11 @@ def is_external_path(path) -> bool:
     return False
 
 
-def _find_external(directory: str, video_id: str, extensions, resp=None):
-    names = []
-    if resp is not None:
-        disposition = resp.content_disposition
-        if disposition and disposition.filename:
-            name = os.path.basename(disposition.filename)
-            if name.startswith(video_id + "."):
-                names.append(name)
-    names.extend(f"{video_id}.{ext}" for ext in extensions)
-    for name in names:
-        path = os.path.join(directory, name)
+def _find_external(directory: str, video_id: str, extensions):
+    if not directory:
+        return None
+    for ext in extensions:
+        path = os.path.join(directory, f"{video_id}.{ext}")
         if os.path.isfile(path) and os.path.getsize(path) > 0:
             return path
     return None
@@ -145,7 +153,8 @@ def time_to_seconds(time):
 
 
 async def _download_media(link: str, kind: str, timeout: int) -> str:
-    video_id = link.split("v=")[-1].split("&")[0] if "v=" in link else link
+    """yt-dlp only — no third-party download API."""
+    video_id = link.split("v=")[-1].split("&")[0] if "v=" in str(link) else str(link)
     if not video_id or len(video_id) < 3:
         return None
 
@@ -159,38 +168,11 @@ async def _download_media(link: str, kind: str, timeout: int) -> str:
             return found
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(DOWNLOAD_DIR, f"{video_id}.{'mp3' if is_audio else 'mp4'}")
-    if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-        return file_path
+    cached = os.path.join(DOWNLOAD_DIR, f"{video_id}.{'mp3' if is_audio else 'mp4'}")
+    if os.path.exists(cached) and os.path.getsize(cached) > 0:
+        return cached
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{API_URL}/download",
-                params={"url": video_id, "type": kind, "api_key": API_KEY},
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
-                if resp.status != 200:
-                    print(f"[youtube] API status={resp.status}")
-                    raise RuntimeError(f"api status {resp.status}")
-                if external:
-                    found = _find_external(external, video_id, extensions, resp)
-                    if found:
-                        return found
-                with open(file_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(131072):
-                        f.write(chunk)
-        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-            return file_path
-    except Exception as e:
-        print(f"[youtube] API download fail: {e}")
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
-
-    print("[youtube] trying yt-dlp fallback...")
+    print(f"[youtube] yt-dlp download ({kind})…")
     return await _ytdlp_download(link, audio=is_audio)
 
 
@@ -202,45 +184,42 @@ async def download_video(link: str) -> str:
     return await _download_media(link, "video", 600)
 
 
-AUTOPLAY_REQUEST_TIMEOUT = 20
-AUTOPLAY_MAX_RETRIES = 3
-AUTOPLAY_RETRY_DELAY = 1
-AUTOPLAY_RETRYABLE_STATUS = (408, 425, 429, 500, 502, 503, 504)
-
-
-async def get_autoplay(
-    video_id: str,
-    timeout: int = AUTOPLAY_REQUEST_TIMEOUT,
-    retries: int = AUTOPLAY_MAX_RETRIES,
-) -> list:
-    video_id = video_id.split("v=")[-1].split("&")[0] if "v=" in video_id else video_id
+async def get_autoplay(video_id: str, timeout: int = 25, retries: int = 2) -> list:
+    """Related tracks via yt search (no external API)."""
+    video_id = video_id.split("v=")[-1].split("&")[0] if "v=" in str(video_id) else str(video_id)
     if not video_id or len(video_id) < 3:
         return []
-    attempt = 0
-    while attempt < retries:
-        attempt += 1
+    tracks = []
+    try:
+        title = None
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    f"{API_URL}/autoplay",
-                    params={"video_id": video_id, "api_key": API_KEY},
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        return data.get("tracks", [])
-                    if resp.status in AUTOPLAY_RETRYABLE_STATUS and attempt < retries:
-                        await asyncio.sleep(AUTOPLAY_RETRY_DELAY)
-                        continue
-                    return []
-        except (asyncio.TimeoutError, aiohttp.ClientError):
-            if attempt < retries:
-                await asyncio.sleep(AUTOPLAY_RETRY_DELAY)
-                continue
-            return []
+            results = VideosSearch(f"https://www.youtube.com/watch?v={video_id}", limit=1)
+            for result in (await results.next()).get("result") or []:
+                title = result.get("title")
+                break
         except Exception:
-            return []
-    return []
+            title = None
+        query = title or video_id
+        results = VideosSearch(query, limit=8)
+        for result in (await results.next()).get("result") or []:
+            vid = result.get("id")
+            if not vid or vid == video_id:
+                continue
+            tracks.append(
+                {
+                    "id": vid,
+                    "title": result.get("title") or "Unknown",
+                    "duration": result.get("duration") or "0:00",
+                    "url": result.get("link")
+                    or f"https://www.youtube.com/watch?v={vid}",
+                    "thumb": (result.get("thumbnails") or [{}])[0].get("url", ""),
+                }
+            )
+            if len(tracks) >= 6:
+                break
+    except Exception as e:
+        print(f"[youtube] autoplay search fail: {e}")
+    return tracks
 
 
 class YouTubeAPI:
@@ -249,7 +228,8 @@ class YouTubeAPI:
         self.regex = r"(?:youtube\.com|youtu\.be)"
         self.status = "https://www.youtube.com/oembed?url="
         self.listbase = "https://youtube.com/playlist?list="
-        self.reg = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+        self.reg = re.compile(r"\x1B(?:[@-Z\\-_]|
+[[0-?]*[ -/]*[@-~])")
 
     async def exists(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
@@ -265,7 +245,7 @@ class YouTubeAPI:
                 for entity in message.entities:
                     if entity.type == MessageEntityType.URL:
                         text = message.text or message.caption
-                        return text[entity.offset: entity.offset + entity.length]
+                        return text[entity.offset : entity.offset + entity.length]
             elif message.caption_entities:
                 for entity in message.caption_entities:
                     if entity.type == MessageEntityType.TEXT_LINK:
@@ -352,6 +332,7 @@ class YouTubeAPI:
         if "&" in link:
             link = link.split("&")[0]
         results = VideosSearch(link, limit=1)
+        title = duration_min = vidid = yturl = thumbnail = None
         for result in (await results.next())["result"]:
             title = result["title"]
             duration_min = result["duration"]
