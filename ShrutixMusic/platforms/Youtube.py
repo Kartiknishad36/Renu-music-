@@ -59,6 +59,91 @@ def _ydl_opts(extra=None):
     return opts
 
 
+def _thumb(vid: str) -> str:
+    if not vid or len(str(vid)) < 6:
+        return ""
+    return f"https://img.youtube.com/vi/{vid}/hqdefault.jpg"
+
+
+def _sec_to_min(sec) -> str:
+    try:
+        sec = int(sec or 0)
+    except Exception:
+        return "0:00"
+    m, s = divmod(max(sec, 0), 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+async def _ytsearch(query: str, limit: int = 1) -> list:
+    """Reliable search: VideosSearch first, then yt-dlp ytsearch."""
+    results = []
+    # 1) py_yt / youtube-search-python style
+    try:
+        vs = VideosSearch(query, limit=limit)
+        data = (await vs.next()).get("result") or []
+        for item in data:
+            vid = item.get("id") or ""
+            if not vid:
+                continue
+            results.append(
+                {
+                    "id": vid,
+                    "title": item.get("title") or "Unknown",
+                    "duration": item.get("duration") or "0:00",
+                    "link": item.get("link")
+                    or f"https://www.youtube.com/watch?v={vid}",
+                    "thumb": (item.get("thumbnails") or [{}])[0].get("url", "").split("?")[0]
+                    or _thumb(vid),
+                }
+            )
+        if results:
+            return results[:limit]
+    except Exception as e:
+        print(f"[youtube] VideosSearch fail: {e}")
+
+    # 2) yt-dlp ytsearch
+    def _run():
+        opts = _ydl_opts(
+            {
+                "skip_download": True,
+                "extract_flat": True,
+                "noplaylist": True,
+            }
+        )
+        out = []
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            for e in (info or {}).get("entries") or []:
+                if not e:
+                    continue
+                vid = e.get("id") or ""
+                if not vid:
+                    continue
+                dur = e.get("duration")
+                out.append(
+                    {
+                        "id": vid,
+                        "title": e.get("title") or "Unknown",
+                        "duration": _sec_to_min(dur) if isinstance(dur, (int, float)) else (str(dur) if dur else "0:00"),
+                        "link": e.get("webpage_url")
+                        or e.get("url")
+                        or f"https://www.youtube.com/watch?v={vid}",
+                        "thumb": _thumb(vid),
+                    }
+                )
+        return out
+
+    try:
+        results = await asyncio.wait_for(asyncio.to_thread(_run), timeout=40)
+        return results[:limit]
+    except Exception as e:
+        print(f"[youtube] yt-dlp search fail: {e}")
+        return []
+
+
 async def _ytdlp_download(link: str, audio: bool = True) -> str:
     video_id = link.split("v=")[-1].split("&")[0] if "v=" in str(link) else str(link)
     video_id = re.sub(r"[^\w-]", "", video_id)[:20] or "track"
@@ -190,36 +275,24 @@ async def get_autoplay(video_id: str, timeout: int = 25, retries: int = 2) -> li
     )
     if not video_id or len(video_id) < 3:
         return []
+    hits = await _ytsearch(f"https://www.youtube.com/watch?v={video_id}", limit=1)
+    title = hits[0]["title"] if hits else video_id
+    related = await _ytsearch(title, limit=8)
     tracks = []
-    try:
-        title = None
-        try:
-            results = VideosSearch(f"https://www.youtube.com/watch?v={video_id}", limit=1)
-            for result in (await results.next()).get("result") or []:
-                title = result.get("title")
-                break
-        except Exception:
-            title = None
-        query = title or video_id
-        results = VideosSearch(query, limit=8)
-        for result in (await results.next()).get("result") or []:
-            vid = result.get("id")
-            if not vid or vid == video_id:
-                continue
-            tracks.append(
-                {
-                    "id": vid,
-                    "title": result.get("title") or "Unknown",
-                    "duration": result.get("duration") or "0:00",
-                    "url": result.get("link")
-                    or f"https://www.youtube.com/watch?v={vid}",
-                    "thumb": (result.get("thumbnails") or [{}])[0].get("url", ""),
-                }
-            )
-            if len(tracks) >= 6:
-                break
-    except Exception as e:
-        print(f"[youtube] autoplay search fail: {e}")
+    for r in related:
+        if r["id"] == video_id:
+            continue
+        tracks.append(
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "duration": r["duration"],
+                "url": r["link"],
+                "thumb": r["thumb"],
+            }
+        )
+        if len(tracks) >= 6:
+            break
     return tracks
 
 
@@ -229,7 +302,6 @@ class YouTubeAPI:
         self.regex = r"(?:youtube\.com|youtu\.be)"
         self.status = "https://www.youtube.com/oembed?url="
         self.listbase = "https://youtube.com/playlist?list="
-        # ANSI strip pattern (single line — do not break)
         self.reg = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
     async def exists(self, link: str, videoid: Union[bool, str] = None):
@@ -256,48 +328,44 @@ class YouTubeAPI:
     async def details(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            title = result["title"]
-            duration_min = result["duration"]
-            thumbnail = result["thumbnails"][0]["url"].split("?")[0]
-            vidid = result["id"]
-            duration_sec = int(time_to_seconds(duration_min)) if duration_min else 0
-        return title, duration_min, duration_sec, thumbnail, vidid
+        hits = await _ytsearch(link, limit=1)
+        if not hits:
+            raise ValueError("No track details")
+        r = hits[0]
+        duration_min = r["duration"]
+        duration_sec = int(time_to_seconds(duration_min)) if duration_min else 0
+        return r["title"], duration_min, duration_sec, r["thumb"], r["id"]
 
     async def title(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            return result["title"]
+        hits = await _ytsearch(link, limit=1)
+        return hits[0]["title"] if hits else None
 
     async def duration(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            return result["duration"]
+        hits = await _ytsearch(link, limit=1)
+        return hits[0]["duration"] if hits else None
 
     async def thumbnail(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        for result in (await results.next())["result"]:
-            return result["thumbnails"][0]["url"].split("?")[0]
+        hits = await _ytsearch(link, limit=1)
+        return hits[0]["thumb"] if hits else None
 
     async def video(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
         try:
             downloaded_file = await download_video(link)
@@ -310,7 +378,7 @@ class YouTubeAPI:
     async def playlist(self, link, limit, user_id, videoid: Union[bool, str] = None):
         if videoid:
             link = self.listbase + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
         try:
             plist = await Playlist.get(link)
@@ -330,29 +398,25 @@ class YouTubeAPI:
     async def track(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
-        results = VideosSearch(link, limit=1)
-        title = duration_min = vidid = yturl = thumbnail = None
-        for result in (await results.next())["result"]:
-            title = result["title"]
-            duration_min = result["duration"]
-            vidid = result["id"]
-            yturl = result["link"]
-            thumbnail = result["thumbnails"][0]["url"].split("?")[0]
+        hits = await _ytsearch(link, limit=1)
+        if not hits:
+            raise ValueError("FAILED TO FETCH TRACK DETAILS")
+        r = hits[0]
         track_details = {
-            "title": title,
-            "link": yturl,
-            "vidid": vidid,
-            "duration_min": duration_min,
-            "thumb": thumbnail,
+            "title": r["title"],
+            "link": r["link"],
+            "vidid": r["id"],
+            "duration_min": r["duration"],
+            "thumb": r["thumb"] or _thumb(r["id"]),
         }
-        return track_details, vidid
+        return track_details, r["id"]
 
     async def formats(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
         ydl = yt_dlp.YoutubeDL(_ydl_opts())
         with ydl:
@@ -378,15 +442,13 @@ class YouTubeAPI:
     async def slider(self, link: str, query_type: int, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + link
-        if "&" in link:
+        if "&" in str(link):
             link = link.split("&")[0]
-        a = VideosSearch(link, limit=10)
-        result = (await a.next()).get("result")
-        title = result[query_type]["title"]
-        duration_min = result[query_type]["duration"]
-        vidid = result[query_type]["id"]
-        thumbnail = result[query_type]["thumbnails"][0]["url"].split("?")[0]
-        return title, duration_min, thumbnail, vidid
+        hits = await _ytsearch(link, limit=10)
+        if not hits or query_type >= len(hits):
+            raise ValueError("No slider results")
+        r = hits[query_type]
+        return r["title"], r["duration"], r["thumb"], r["id"]
 
     async def download(
         self,
