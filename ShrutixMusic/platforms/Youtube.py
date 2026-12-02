@@ -101,7 +101,6 @@ async def _ytdlp_download(link: str, audio: bool = True) -> str:
                     cand = os.path.join(DOWNLOAD_DIR, f"{vid}.{ext}")
                     if os.path.isfile(cand) and os.path.getsize(cand) > 1024:
                         return cand
-            # any matching new file
             for name in os.listdir(DOWNLOAD_DIR):
                 if name.startswith(str(vid)) and os.path.getsize(
                     os.path.join(DOWNLOAD_DIR, name)
@@ -110,7 +109,9 @@ async def _ytdlp_download(link: str, audio: bool = True) -> str:
             return None
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_run), timeout=300 if audio else 600)
+        return await asyncio.wait_for(
+            asyncio.to_thread(_run), timeout=300 if audio else 600
+        )
     except Exception as e:
         print(f"[youtube] yt-dlp fail: {e}")
         return None
@@ -153,7 +154,6 @@ def time_to_seconds(time):
 
 
 async def _download_media(link: str, kind: str, timeout: int) -> str:
-    """yt-dlp only — no third-party download API."""
     video_id = link.split("v=")[-1].split("&")[0] if "v=" in str(link) else str(link)
     if not video_id or len(video_id) < 3:
         return None
@@ -172,7 +172,7 @@ async def _download_media(link: str, kind: str, timeout: int) -> str:
     if os.path.exists(cached) and os.path.getsize(cached) > 0:
         return cached
 
-    print(f"[youtube] yt-dlp download ({kind})…")
+    print(f"[youtube] yt-dlp download ({kind})...")
     return await _ytdlp_download(link, audio=is_audio)
 
 
@@ -185,8 +185,9 @@ async def download_video(link: str) -> str:
 
 
 async def get_autoplay(video_id: str, timeout: int = 25, retries: int = 2) -> list:
-    """Related tracks via yt search (no external API)."""
-    video_id = video_id.split("v=")[-1].split("&")[0] if "v=" in str(video_id) else str(video_id)
+    video_id = (
+        video_id.split("v=")[-1].split("&")[0] if "v=" in str(video_id) else str(video_id)
+    )
     if not video_id or len(video_id) < 3:
         return []
     tracks = []
@@ -228,8 +229,8 @@ class YouTubeAPI:
         self.regex = r"(?:youtube\.com|youtu\.be)"
         self.status = "https://www.youtube.com/oembed?url="
         self.listbase = "https://youtube.com/playlist?list="
-        self.reg = re.compile(r"\x1B(?:[@-Z\\-_]|
-[[0-?]*[ -/]*[@-~])")
+        # ANSI strip pattern (single line — do not break)
+        self.reg = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
     async def exists(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
