@@ -6,9 +6,22 @@ from typing import Union
 import yt_dlp
 from pyrogram.enums import MessageEntityType
 from pyrogram.types import Message
-from py_yt import VideosSearch, Playlist
+
+try:
+    from py_yt import VideosSearch, Playlist
+except Exception:
+    try:
+        from youtubesearchpython.__future__ import VideosSearch, Playlist
+    except Exception:
+        VideosSearch = None
+        Playlist = None
 
 DOWNLOAD_DIR = "downloads"
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+# Simple in-memory cache for track details (query/id -> details)
+_TRACK_CACHE: dict = {}
+_STREAM_CACHE: dict = {}
 
 
 def _find_cookiefile() -> str:
@@ -34,7 +47,7 @@ COOKIEFILE = _find_cookiefile()
 if COOKIEFILE:
     print(f"[youtube] cookies: {COOKIEFILE}")
 else:
-    print("[youtube] WARNING: no cookie file — YouTube may block downloads")
+    print("[youtube] no cookie file — ok for many tracks; set COOKIES_PATH if blocked")
 
 
 def _ydl_opts(extra=None):
@@ -43,9 +56,13 @@ def _ydl_opts(extra=None):
         "no_warnings": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
+        "socket_timeout": 20,
+        "retries": 2,
+        "fragment_retries": 2,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "tv_embedded", "web"],
+                # android is usually fastest / least blocked for metadata + audio
+                "player_client": ["android", "ios", "web"],
             }
         },
     }
@@ -77,45 +94,135 @@ def _sec_to_min(sec) -> str:
     return f"{m}:{s:02d}"
 
 
-async def _ytsearch(query: str, limit: int = 1) -> list:
-    """Reliable search: VideosSearch first, then yt-dlp ytsearch."""
-    results = []
-    # 1) py_yt / youtube-search-python style
+def time_to_seconds(time):
+    stringt = str(time or "0")
+    parts = stringt.split(":")
     try:
-        vs = VideosSearch(query, limit=limit)
-        data = (await vs.next()).get("result") or []
-        for item in data:
-            vid = item.get("id") or ""
-            if not vid:
-                continue
-            results.append(
+        return sum(int(x) * 60 ** i for i, x in enumerate(reversed(parts)))
+    except Exception:
+        return 0
+
+
+_VID_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?v=|embed/|shorts/|live/|v/)|[?&]v=)([\w-]{11})"
+)
+_ID_ONLY = re.compile(r"^[\w-]{11}$")
+
+
+def extract_video_id(link: str) -> str:
+    """Pull 11-char YouTube id from URL or bare id."""
+    if not link:
+        return ""
+    s = str(link).strip()
+    m = _VID_RE.search(s)
+    if m:
+        return m.group(1)
+    if _ID_ONLY.match(s):
+        return s
+    # playlist?list= + v=
+    if "v=" in s:
+        try:
+            return s.split("v=")[1].split("&")[0][:11]
+        except Exception:
+            pass
+    return ""
+
+
+def _watch_url(vid: str) -> str:
+    return f"https://www.youtube.com/watch?v={vid}"
+
+
+async def _extract_info(url: str, download: bool = False):
+    def _run():
+        with yt_dlp.YoutubeDL(
+            _ydl_opts(
                 {
-                    "id": vid,
-                    "title": item.get("title") or "Unknown",
-                    "duration": item.get("duration") or "0:00",
-                    "link": item.get("link")
-                    or f"https://www.youtube.com/watch?v={vid}",
-                    "thumb": (item.get("thumbnails") or [{}])[0].get("url", "").split("?")[0]
-                    or _thumb(vid),
+                    "skip_download": not download,
+                    "noplaylist": True,
                 }
             )
-        if results:
-            return results[:limit]
+        ) as ydl:
+            return ydl.extract_info(url, download=download)
+
+    return await asyncio.wait_for(asyncio.to_thread(_run), timeout=45)
+
+
+async def _info_from_id(vid: str) -> dict | None:
+    """Direct metadata — no search. Fixes FAILED TO FETCH TRACK DETAILS."""
+    if not vid:
+        return None
+    if vid in _TRACK_CACHE:
+        return _TRACK_CACHE[vid]
+    url = _watch_url(vid)
+    try:
+        info = await _extract_info(url, download=False)
+        if not info:
+            return None
+        title = info.get("title") or "Unknown"
+        dur = info.get("duration") or 0
+        out = {
+            "id": info.get("id") or vid,
+            "title": title,
+            "duration": _sec_to_min(dur),
+            "duration_sec": int(dur) if dur else 0,
+            "link": info.get("webpage_url") or url,
+            "thumb": _thumb(info.get("id") or vid),
+        }
+        _TRACK_CACHE[vid] = out
+        return out
     except Exception as e:
-        print(f"[youtube] VideosSearch fail: {e}")
+        print(f"[youtube] extract_info fail {vid}: {e}")
+        return None
+
+
+async def _ytsearch(query: str, limit: int = 1) -> list:
+    """Text search only. For URLs use _info_from_id."""
+    results = []
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    # If query is already a YT URL/id → direct info
+    vid = extract_video_id(q)
+    if vid:
+        info = await _info_from_id(vid)
+        if info:
+            return [info]
+
+    # 1) VideosSearch
+    if VideosSearch is not None:
+        try:
+            vs = VideosSearch(q, limit=limit)
+            data = (await vs.next()).get("result") or []
+            for item in data:
+                vid = item.get("id") or ""
+                if not vid:
+                    continue
+                results.append(
+                    {
+                        "id": vid,
+                        "title": item.get("title") or "Unknown",
+                        "duration": item.get("duration") or "0:00",
+                        "link": item.get("link") or _watch_url(vid),
+                        "thumb": (item.get("thumbnails") or [{}])[0]
+                        .get("url", "")
+                        .split("?")[0]
+                        or _thumb(vid),
+                    }
+                )
+            if results:
+                return results[:limit]
+        except Exception as e:
+            print(f"[youtube] VideosSearch fail: {e}")
 
     # 2) yt-dlp ytsearch
     def _run():
         opts = _ydl_opts(
-            {
-                "skip_download": True,
-                "extract_flat": True,
-                "noplaylist": True,
-            }
+            {"skip_download": True, "extract_flat": "in_playlist", "noplaylist": True}
         )
         out = []
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
             for e in (info or {}).get("entries") or []:
                 if not e:
                     continue
@@ -127,47 +234,113 @@ async def _ytsearch(query: str, limit: int = 1) -> list:
                     {
                         "id": vid,
                         "title": e.get("title") or "Unknown",
-                        "duration": _sec_to_min(dur) if isinstance(dur, (int, float)) else (str(dur) if dur else "0:00"),
-                        "link": e.get("webpage_url")
-                        or e.get("url")
-                        or f"https://www.youtube.com/watch?v={vid}",
+                        "duration": _sec_to_min(dur)
+                        if isinstance(dur, (int, float))
+                        else (str(dur) if dur else "0:00"),
+                        "link": e.get("webpage_url") or _watch_url(vid),
                         "thumb": _thumb(vid),
                     }
                 )
         return out
 
     try:
-        results = await asyncio.wait_for(asyncio.to_thread(_run), timeout=40)
+        results = await asyncio.wait_for(asyncio.to_thread(_run), timeout=35)
         return results[:limit]
     except Exception as e:
         print(f"[youtube] yt-dlp search fail: {e}")
         return []
 
 
-async def _ytdlp_download(link: str, audio: bool = True) -> str:
-    video_id = link.split("v=")[-1].split("&")[0] if "v=" in str(link) else str(link)
-    video_id = re.sub(r"[^\w-]", "", video_id)[:20] or "track"
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    url = link if "http" in str(link) else f"https://www.youtube.com/watch?v={video_id}"
+async def _get_stream_url(link: str, video: bool = False) -> str | None:
+    """Direct media URL for pytgcalls — much faster than full download."""
+    vid = extract_video_id(link) or (link if _ID_ONLY.match(str(link) or "") else "")
+    cache_key = f"{'v' if video else 'a'}:{vid or link}"
+    if cache_key in _STREAM_CACHE:
+        return _STREAM_CACHE[cache_key]
 
+    url = link if "http" in str(link) else _watch_url(vid)
+
+    def _run():
+        fmt = (
+            "best[height<=720][ext=mp4]/best[height<=720]/best"
+            if video
+            else "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best"
+        )
+        with yt_dlp.YoutubeDL(
+            _ydl_opts({"format": fmt, "skip_download": True, "noplaylist": True})
+        ) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info:
+                return None
+            # preferred format url
+            if info.get("url") and not info.get("formats"):
+                return info["url"]
+            formats = info.get("formats") or []
+            # pick best matching
+            if video:
+                cands = [
+                    f
+                    for f in formats
+                    if f.get("url")
+                    and f.get("vcodec") not in (None, "none")
+                    and f.get("acodec") not in (None, "none")
+                ]
+                if not cands:
+                    cands = [f for f in formats if f.get("url") and f.get("vcodec") not in (None, "none")]
+            else:
+                cands = [
+                    f
+                    for f in formats
+                    if f.get("url")
+                    and f.get("acodec") not in (None, "none")
+                    and f.get("vcodec") in (None, "none")
+                ]
+                if not cands:
+                    cands = [f for f in formats if f.get("url") and f.get("acodec") not in (None, "none")]
+            if not cands and info.get("url"):
+                return info["url"]
+            if not cands:
+                return None
+            # highest abr / tbr
+            cands.sort(key=lambda f: (f.get("abr") or f.get("tbr") or 0), reverse=True)
+            return cands[0].get("url")
+
+    try:
+        stream = await asyncio.wait_for(asyncio.to_thread(_run), timeout=40)
+        if stream:
+            _STREAM_CACHE[cache_key] = stream
+        return stream
+    except Exception as e:
+        print(f"[youtube] stream url fail: {e}")
+        return None
+
+
+async def _ytdlp_download(link: str, audio: bool = True) -> str | None:
+    """Fast local download — m4a/webm, NO slow mp3 re-encode."""
+    vid = extract_video_id(link)
+    if not vid:
+        vid = re.sub(r"[^\w-]", "", str(link))[:20] or "track"
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    url = link if "http" in str(link) else _watch_url(vid)
+
+    # cache hit
+    for ext in (("m4a", "webm", "opus", "mp3") if audio else ("mp4", "mkv", "webm")):
+        cand = os.path.join(DOWNLOAD_DIR, f"{vid}.{ext}")
+        if os.path.isfile(cand) and os.path.getsize(cand) > 2048:
+            return cand
+
+    outtmpl = os.path.join(DOWNLOAD_DIR, f"{vid}.%(ext)s")
     if audio:
-        outtmpl = os.path.join(DOWNLOAD_DIR, f"{video_id}.%(ext)s")
+        # Prefer container we can pipe as-is (no FFmpegExtractAudio = much faster)
         extra = {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best",
             "outtmpl": outtmpl,
             "noplaylist": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ],
+            "prefer_ffmpeg": False,
         }
     else:
-        outtmpl = os.path.join(DOWNLOAD_DIR, f"{video_id}.%(ext)s")
         extra = {
-            "format": "best[height<=720]/best",
+            "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
             "outtmpl": outtmpl,
             "noplaylist": True,
         }
@@ -175,30 +348,24 @@ async def _ytdlp_download(link: str, audio: bool = True) -> str:
     def _run():
         with yt_dlp.YoutubeDL(_ydl_opts(extra)) as ydl:
             info = ydl.extract_info(url, download=True)
-            vid = (info or {}).get("id") or video_id
-            if audio:
-                for ext in ("mp3", "m4a", "webm", "opus", "ogg"):
-                    cand = os.path.join(DOWNLOAD_DIR, f"{vid}.{ext}")
-                    if os.path.isfile(cand) and os.path.getsize(cand) > 1024:
-                        return cand
-            else:
-                for ext in ("mp4", "mkv", "webm"):
-                    cand = os.path.join(DOWNLOAD_DIR, f"{vid}.{ext}")
-                    if os.path.isfile(cand) and os.path.getsize(cand) > 1024:
-                        return cand
+            got = (info or {}).get("id") or vid
             for name in os.listdir(DOWNLOAD_DIR):
-                if name.startswith(str(vid)) and os.path.getsize(
+                if name.startswith(str(got)) and os.path.getsize(
                     os.path.join(DOWNLOAD_DIR, name)
-                ) > 1024:
+                ) > 2048:
                     return os.path.join(DOWNLOAD_DIR, name)
-            return None
+            # prepared filename
+            try:
+                return ydl.prepare_filename(info)
+            except Exception:
+                return None
 
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(_run), timeout=300 if audio else 600
+            asyncio.to_thread(_run), timeout=180 if audio else 300
         )
     except Exception as e:
-        print(f"[youtube] yt-dlp fail: {e}")
+        print(f"[youtube] download fail: {e}")
         return None
 
 
@@ -209,8 +376,6 @@ def _env_dir(name: str) -> str:
 
 AUDIO_DOWNLOAD_PATH = _env_dir("AUDIO_DOWNLOAD_PATH")
 VIDEO_DOWNLOAD_PATH = _env_dir("VIDEO_DOWNLOAD_PATH")
-AUDIO_EXTENSIONS = ("webm", "m4a", "mp3", "ogg")
-VIDEO_EXTENSIONS = ("mp4", "mkv", "webm")
 
 
 def is_external_path(path) -> bool:
@@ -223,60 +388,31 @@ def is_external_path(path) -> bool:
     return False
 
 
-def _find_external(directory: str, video_id: str, extensions):
-    if not directory:
-        return None
-    for ext in extensions:
-        path = os.path.join(directory, f"{video_id}.{ext}")
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            return path
-    return None
+async def download_song(link: str) -> str | None:
+    # 1) try direct stream URL (fastest for VC)
+    use_stream = os.environ.get("YT_STREAM_URL", "1").strip() not in ("0", "false", "no")
+    if use_stream:
+        stream = await _get_stream_url(link, video=False)
+        if stream:
+            return stream
+    return await _ytdlp_download(link, audio=True)
 
 
-def time_to_seconds(time):
-    stringt = str(time)
-    return sum(int(x) * 60 ** i for i, x in enumerate(reversed(stringt.split(":"))))
-
-
-async def _download_media(link: str, kind: str, timeout: int) -> str:
-    video_id = link.split("v=")[-1].split("&")[0] if "v=" in str(link) else str(link)
-    if not video_id or len(video_id) < 3:
-        return None
-
-    is_audio = kind == "audio"
-    external = AUDIO_DOWNLOAD_PATH if is_audio else VIDEO_DOWNLOAD_PATH
-    extensions = AUDIO_EXTENSIONS if is_audio else VIDEO_EXTENSIONS
-
-    if external:
-        found = _find_external(external, video_id, extensions)
-        if found:
-            return found
-
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    cached = os.path.join(DOWNLOAD_DIR, f"{video_id}.{'mp3' if is_audio else 'mp4'}")
-    if os.path.exists(cached) and os.path.getsize(cached) > 0:
-        return cached
-
-    print(f"[youtube] yt-dlp download ({kind})...")
-    return await _ytdlp_download(link, audio=is_audio)
-
-
-async def download_song(link: str) -> str:
-    return await _download_media(link, "audio", 300)
-
-
-async def download_video(link: str) -> str:
-    return await _download_media(link, "video", 600)
+async def download_video(link: str) -> str | None:
+    use_stream = os.environ.get("YT_STREAM_URL", "1").strip() not in ("0", "false", "no")
+    if use_stream:
+        stream = await _get_stream_url(link, video=True)
+        if stream:
+            return stream
+    return await _ytdlp_download(link, audio=False)
 
 
 async def get_autoplay(video_id: str, timeout: int = 25, retries: int = 2) -> list:
-    video_id = (
-        video_id.split("v=")[-1].split("&")[0] if "v=" in str(video_id) else str(video_id)
-    )
+    video_id = extract_video_id(video_id) or str(video_id)
     if not video_id or len(video_id) < 3:
         return []
-    hits = await _ytsearch(f"https://www.youtube.com/watch?v={video_id}", limit=1)
-    title = hits[0]["title"] if hits else video_id
+    info = await _info_from_id(video_id)
+    title = info["title"] if info else video_id
     related = await _ytsearch(title, limit=8)
     tracks = []
     for r in related:
@@ -306,67 +442,59 @@ class YouTubeAPI:
 
     async def exists(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
-            link = self.base + link
-        return bool(re.search(self.regex, link))
+            link = self.base + str(link)
+        return bool(re.search(self.regex, str(link or ""))) or bool(
+            extract_video_id(str(link or ""))
+        )
 
     async def url(self, message_1: Message) -> Union[str, None]:
         messages = [message_1]
         if message_1.reply_to_message:
             messages.append(message_1.reply_to_message)
         for message in messages:
+            text = message.text or message.caption or ""
             if message.entities:
                 for entity in message.entities:
                     if entity.type == MessageEntityType.URL:
-                        text = message.text or message.caption
                         return text[entity.offset : entity.offset + entity.length]
-            elif message.caption_entities:
+                    if entity.type == MessageEntityType.TEXT_LINK and entity.url:
+                        return entity.url
+            if message.caption_entities:
                 for entity in message.caption_entities:
-                    if entity.type == MessageEntityType.TEXT_LINK:
+                    if entity.type == MessageEntityType.TEXT_LINK and entity.url:
                         return entity.url
         return None
 
     async def details(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
-        hits = await _ytsearch(link, limit=1)
-        if not hits:
-            raise ValueError("No track details")
-        r = hits[0]
-        duration_min = r["duration"]
-        duration_sec = int(time_to_seconds(duration_min)) if duration_min else 0
-        return r["title"], duration_min, duration_sec, r["thumb"], r["id"]
+            link = self.base + str(link)
+        link = str(link).split("&")[0] if "&" in str(link) else str(link)
+        vid = extract_video_id(link)
+        info = await _info_from_id(vid) if vid else None
+        if not info:
+            hits = await _ytsearch(link, limit=1)
+            if not hits:
+                raise ValueError("No track details")
+            info = hits[0]
+        duration_min = info.get("duration") or "0:00"
+        duration_sec = int(info.get("duration_sec") or time_to_seconds(duration_min))
+        return info["title"], duration_min, duration_sec, info["thumb"], info["id"]
 
     async def title(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
-        hits = await _ytsearch(link, limit=1)
-        return hits[0]["title"] if hits else None
+        t, *_ = await self.details(link, videoid)
+        return t
 
     async def duration(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
-        hits = await _ytsearch(link, limit=1)
-        return hits[0]["duration"] if hits else None
+        _, d, *_ = await self.details(link, videoid)
+        return d
 
     async def thumbnail(self, link: str, videoid: Union[bool, str] = None):
-        if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
-        hits = await _ytsearch(link, limit=1)
-        return hits[0]["thumb"] if hits else None
+        *_, thumb, _id = await self.details(link, videoid)
+        return thumb
 
     async def video(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
+            link = self.base + str(link)
         try:
             downloaded_file = await download_video(link)
             if downloaded_file:
@@ -377,77 +505,95 @@ class YouTubeAPI:
 
     async def playlist(self, link, limit, user_id, videoid: Union[bool, str] = None):
         if videoid:
-            link = self.listbase + link
+            link = self.listbase + str(link)
         if "&" in str(link):
-            link = link.split("&")[0]
+            link = str(link).split("&")[0]
+        if Playlist is None:
+            return []
         try:
             plist = await Playlist.get(link)
         except Exception:
             return []
         videos = plist.get("videos") or []
         ids = []
-        for data in videos[:limit]:
+        for data in videos[: int(limit)]:
             if not data:
                 continue
             vid = data.get("id")
-            if not vid:
-                continue
-            ids.append(vid)
+            if vid:
+                ids.append(vid)
         return ids
 
     async def track(self, link: str, videoid: Union[bool, str] = None):
+        """Always resolve title/id — URL/id via extract_info, text via search."""
+        raw = str(link or "").strip()
         if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
-        hits = await _ytsearch(link, limit=1)
-        if not hits:
+            raw = self.base + raw
+        if "&" in raw and "list=" not in raw.split("&")[0]:
+            raw = raw.split("&")[0]
+
+        vid = extract_video_id(raw)
+        info = None
+        if vid:
+            info = await _info_from_id(vid)
+        if not info:
+            hits = await _ytsearch(raw, limit=1)
+            if hits:
+                info = hits[0]
+        if not info and vid:
+            # last chance: force search by id string
+            hits = await _ytsearch(vid, limit=1)
+            if hits:
+                info = hits[0]
+
+        if not info:
             raise ValueError("FAILED TO FETCH TRACK DETAILS")
-        r = hits[0]
+
         track_details = {
-            "title": r["title"],
-            "link": r["link"],
-            "vidid": r["id"],
-            "duration_min": r["duration"],
-            "thumb": r["thumb"] or _thumb(r["id"]),
+            "title": info["title"],
+            "link": info.get("link") or _watch_url(info["id"]),
+            "vidid": info["id"],
+            "duration_min": info.get("duration") or "0:00",
+            "thumb": info.get("thumb") or _thumb(info["id"]),
         }
-        return track_details, r["id"]
+        return track_details, info["id"]
 
     async def formats(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
-            link = self.base + link
+            link = self.base + str(link)
         if "&" in str(link):
-            link = link.split("&")[0]
-        ydl = yt_dlp.YoutubeDL(_ydl_opts())
-        with ydl:
+            link = str(link).split("&")[0]
+
+        def _run():
+            ydl = yt_dlp.YoutubeDL(_ydl_opts())
             formats_available = []
             r = ydl.extract_info(link, download=False)
-            for format in r["formats"]:
+            for format in r.get("formats") or []:
                 try:
-                    if "dash" not in str(format["format"]).lower():
+                    if "dash" not in str(format.get("format", "")).lower():
                         formats_available.append(
                             {
-                                "format": format["format"],
+                                "format": format.get("format"),
                                 "filesize": format.get("filesize"),
-                                "format_id": format["format_id"],
-                                "ext": format["ext"],
-                                "format_note": format["format_note"],
+                                "format_id": format.get("format_id"),
+                                "ext": format.get("ext"),
+                                "format_note": format.get("format_note"),
                                 "yturl": link,
                             }
                         )
                 except Exception:
                     continue
-        return formats_available, link
+            return formats_available, link
+
+        return await asyncio.to_thread(_run)
 
     async def slider(self, link: str, query_type: int, videoid: Union[bool, str] = None):
         if videoid:
-            link = self.base + link
-        if "&" in str(link):
-            link = link.split("&")[0]
-        hits = await _ytsearch(link, limit=10)
-        if not hits or query_type >= len(hits):
+            link = self.base + str(link)
+        hits = await _ytsearch(str(link), limit=10)
+        if not hits or int(query_type) >= len(hits):
             raise ValueError("No slider results")
-        r = hits[query_type]
+        r = hits[int(query_type)]
         return r["title"], r["duration"], r["thumb"], r["id"]
 
     async def download(
@@ -462,7 +608,7 @@ class YouTubeAPI:
         title: Union[bool, str] = None,
     ) -> str:
         if videoid:
-            link = self.base + link
+            link = self.base + str(link)
         try:
             if video:
                 downloaded_file = await download_video(link)
@@ -471,7 +617,8 @@ class YouTubeAPI:
             if downloaded_file:
                 return downloaded_file, True
             return None, False
-        except Exception:
+        except Exception as e:
+            print(f"[youtube] download() error: {e}")
             return None, False
 
 
