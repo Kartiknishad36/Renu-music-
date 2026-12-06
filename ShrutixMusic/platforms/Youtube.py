@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 from typing import Union
+from urllib.parse import quote
 
 import yt_dlp
 from pyrogram.enums import MessageEntityType
@@ -25,7 +26,6 @@ DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 _TRACK_CACHE: dict = {}
 
-# Public APIs when YouTube/yt-dlp is blocked on host (Render etc.)
 _PIPED = [
     "https://pipedapi.kavin.rocks",
     "https://pipedapi.adminforge.de",
@@ -43,14 +43,8 @@ def _find_cookiefile() -> str:
     env = os.environ.get("COOKIES_PATH") or os.environ.get("YOUTUBE_COOKIES") or ""
     if env.strip():
         candidates.append(os.path.abspath(os.path.expanduser(env.strip())))
-    candidates.extend(
-        [
-            os.path.abspath("cookies/Nand.txt"),
-            os.path.abspath("cookies/cookies.txt"),
-            os.path.abspath("cookies.txt"),
-            os.path.abspath("youtube_cookies.txt"),
-        ]
-    )
+    for p in ("cookies/Nand.txt", "cookies/cookies.txt", "cookies.txt", "youtube_cookies.txt"):
+        candidates.append(os.path.abspath(p))
     for path in candidates:
         if path and os.path.isfile(path) and os.path.getsize(path) > 50:
             return path
@@ -156,15 +150,13 @@ async def _http_json(url: str, timeout: float = 12):
                     return None
                 return await resp.json(content_type=None)
     except Exception as e:
-        print(f"[youtube] http {url[:40]}: {e}")
+        print(f"[youtube] http fail: {e}")
         return None
 
 
 async def _oembed(vid: str):
-    """Works even when yt-dlp is blocked — title + thumb."""
     data = await _http_json(
-        f"https://www.youtube.com/oembed?url={_watch_url(vid)}&format=json",
-        timeout=10,
+        f"https://www.youtube.com/oembed?url={_watch_url(vid)}&format=json", timeout=10
     )
     if not data:
         return None
@@ -182,9 +174,8 @@ async def _info_from_id(vid: str):
         return None
     if vid in _TRACK_CACHE:
         return _TRACK_CACHE[vid]
-
-    # 1) yt-dlp
     try:
+
         def _run():
             with yt_dlp.YoutubeDL(_ydl_opts({"skip_download": True, "noplaylist": True})) as ydl:
                 return ydl.extract_info(_watch_url(vid), download=False)
@@ -204,8 +195,6 @@ async def _info_from_id(vid: str):
             return out
     except Exception as e:
         print(f"[youtube] ytdlp info fail: {e}")
-
-    # 2) oembed (reliable)
     out = await _oembed(vid)
     if out:
         _TRACK_CACHE[vid] = out
@@ -215,28 +204,22 @@ async def _info_from_id(vid: str):
 
 async def _search_piped(query: str, limit: int) -> list:
     out = []
+    q = quote(query)
     for base in _PIPED:
-        data = await _http_json(
-            f"{base}/search?q={aiohttp.helpers.quote(query) if aiohttp else query}&filter=videos",
-            timeout=10,
-        )
+        data = await _http_json(f"{base}/search?q={q}&filter=videos", timeout=10)
         if not data:
             continue
         items = data if isinstance(data, list) else data.get("items") or []
         for it in items:
-            if (it.get("type") or "").lower() not in ("stream", "video", ""):
-                if it.get("url") and "/watch" not in str(it.get("url")):
-                    continue
             vid = it.get("id") or ""
             if not vid and it.get("url"):
                 vid = extract_video_id("https://youtube.com" + str(it.get("url")))
             if not vid or len(vid) != 11:
                 continue
             dur = it.get("duration")
-            if isinstance(dur, (int, float)):
-                duration = _sec_to_min(dur)
-            else:
-                duration = str(dur) if dur else "0:00"
+            duration = (
+                _sec_to_min(dur) if isinstance(dur, (int, float)) else (str(dur) if dur else "0:00")
+            )
             out.append(_pack(vid, it.get("title") or "Unknown", duration))
             if len(out) >= limit:
                 return out
@@ -247,13 +230,7 @@ async def _search_piped(query: str, limit: int) -> list:
 
 async def _search_invidious(query: str, limit: int) -> list:
     out = []
-    q = query
-    try:
-        from urllib.parse import quote
-
-        q = quote(query)
-    except Exception:
-        pass
+    q = quote(query)
     for base in _INVIDIOUS:
         data = await _http_json(f"{base}/api/v1/search?q={q}&type=video", timeout=10)
         if not isinstance(data, list):
@@ -263,15 +240,7 @@ async def _search_invidious(query: str, limit: int) -> list:
             if not vid:
                 continue
             dur = it.get("lengthSeconds") or 0
-            out.append(
-                _pack(
-                    vid,
-                    it.get("title") or "Unknown",
-                    _sec_to_min(dur),
-                    _watch_url(vid),
-                    _thumb(vid),
-                )
-            )
+            out.append(_pack(vid, it.get("title") or "Unknown", _sec_to_min(dur)))
             if len(out) >= limit:
                 return out
         if out:
@@ -283,14 +252,12 @@ async def _ytsearch(query: str, limit: int = 1) -> list:
     q = (query or "").strip()
     if not q:
         return []
-
     vid = extract_video_id(q)
     if vid:
         info = await _info_from_id(vid)
         if info:
             return [info]
 
-    # 1) VideosSearch
     if VideosSearch is not None:
         try:
             vs = VideosSearch(q, limit=limit)
@@ -315,10 +282,11 @@ async def _ytsearch(query: str, limit: int = 1) -> list:
         except Exception as e:
             print(f"[youtube] VideosSearch: {e}")
 
-    # 2) yt-dlp ytsearch
     def _run():
         with yt_dlp.YoutubeDL(
-            _ydl_opts({"skip_download": True, "extract_flat": "in_playlist", "noplaylist": True})
+            _ydl_opts(
+                {"skip_download": True, "extract_flat": "in_playlist", "noplaylist": True}
+            )
         ) as ydl:
             info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
             out = []
@@ -333,7 +301,9 @@ async def _ytsearch(query: str, limit: int = 1) -> list:
                     _pack(
                         vid,
                         e.get("title") or "Unknown",
-                        _sec_to_min(dur) if isinstance(dur, (int, float)) else (str(dur) if dur else "0:00"),
+                        _sec_to_min(dur)
+                        if isinstance(dur, (int, float))
+                        else (str(dur) if dur else "0:00"),
                         e.get("webpage_url") or _watch_url(vid),
                     )
                 )
@@ -346,16 +316,14 @@ async def _ytsearch(query: str, limit: int = 1) -> list:
     except Exception as e:
         print(f"[youtube] ytdlp search: {e}")
 
-    # 3) Piped / Invidious (when host is blocked by Google)
     for searcher in (_search_piped, _search_invidious):
         try:
             results = await searcher(q, limit)
             if results:
-                print(f"[youtube] fallback search OK via {searcher.__name__}")
+                print(f"[youtube] OK {searcher.__name__}")
                 return results[:limit]
         except Exception as e:
             print(f"[youtube] {searcher.__name__}: {e}")
-
     return []
 
 
@@ -395,11 +363,7 @@ def _download_once(url: str, vid: str, audio: bool, use_ffmpeg: bool):
             "outtmpl": outtmpl,
             "noplaylist": True,
             "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "m4a",
-                    "preferredquality": "128",
-                }
+                {"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "128"}
             ],
         }
     else:
@@ -408,7 +372,6 @@ def _download_once(url: str, vid: str, audio: bool, use_ffmpeg: bool):
             "outtmpl": outtmpl,
             "noplaylist": True,
         }
-
     with yt_dlp.YoutubeDL(_ydl_opts(extra)) as ydl:
         info = ydl.extract_info(url, download=True)
         got = (info or {}).get("id") or vid
@@ -437,7 +400,6 @@ async def _ytdlp_download(link: str, audio: bool = True):
     vid = extract_video_id(link) or re.sub(r"[^\w-]", "", str(link))[:20] or "track"
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     url = link if "http" in str(link) else _watch_url(vid)
-
     cached = _find_cached(vid, audio)
     if cached:
         return cached
@@ -533,7 +495,9 @@ class YouTubeAPI:
     async def exists(self, link: str, videoid: Union[bool, str] = None):
         if videoid:
             link = self.base + str(link)
-        return bool(re.search(self.regex, str(link or ""))) or bool(extract_video_id(str(link or "")))
+        return bool(re.search(self.regex, str(link or ""))) or bool(
+            extract_video_id(str(link or ""))
+        )
 
     async def url(self, message_1: Message) -> Union[str, None]:
         messages = [message_1]
@@ -612,7 +576,6 @@ class YouTubeAPI:
             raw = self.base + raw
         if "&" in raw and "list=" not in raw.split("&")[0]:
             raw = raw.split("&")[0]
-
         print(f"[youtube] track() query={raw!r}")
         vid = extract_video_id(raw)
         info = await _info_from_id(vid) if vid else None
@@ -622,12 +585,10 @@ class YouTubeAPI:
         if not info and vid:
             hits = await _ytsearch(vid, limit=1)
             info = hits[0] if hits else None
-
         if not info:
             print("[youtube] track() ALL methods failed")
             raise ValueError("FAILED TO FETCH TRACK DETAILS")
-
-        print(f"[youtube] track() OK id={info['id']} title={info['title'][:40]}")
+        print(f"[youtube] track() OK id={info['id']}")
         return {
             "title": info["title"],
             "link": info.get("link") or _watch_url(info["id"]),
