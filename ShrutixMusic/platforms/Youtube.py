@@ -25,14 +25,20 @@ except Exception:
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-# ArtistBots API — https://artistbotsapi.bond
 try:
     from config import MUSIC_API_URL, MUSIC_API_KEY
 except Exception:
     MUSIC_API_URL = (
-        os.getenv("MUSIC_API_URL") or os.getenv("SHRUTI_API_URL") or "https://artistbotsapi.bond"
+        os.getenv("MUSIC_API_URL")
+        or os.getenv("ARTISTBOTS_API_URL")
+        or "https://api.artistbotsapi.bond"
     ).rstrip("/")
-    MUSIC_API_KEY = os.getenv("MUSIC_API_KEY") or os.getenv("SHRUTI_API_KEY") or ""
+    MUSIC_API_KEY = (
+        os.getenv("MUSIC_API_KEY")
+        or os.getenv("ARTISTBOTS_KEY")
+        or os.getenv("SHRUTI_API_KEY")
+        or ""
+    )
 
 _TRACK_CACHE: dict = {}
 
@@ -166,74 +172,113 @@ async def _http_json(url: str, timeout: float = 12):
 
 
 async def _artistbots_download(link: str, audio: bool = True):
-    """ArtistBots API: GET /download and /stream?format=json"""
+    """Official ArtistBots: GET /download?url=<id>&type=audio|video&api_key=<KEY>"""
+    try:
+        from config import MUSIC_API_URL, MUSIC_API_KEY, ENABLE_MUSIC_API
+    except Exception:
+        MUSIC_API_URL = (
+            os.getenv("MUSIC_API_URL")
+            or os.getenv("ARTISTBOTS_API_URL")
+            or "https://api.artistbotsapi.bond"
+        ).rstrip("/")
+        MUSIC_API_KEY = (
+            os.getenv("MUSIC_API_KEY")
+            or os.getenv("ARTISTBOTS_KEY")
+            or os.getenv("SHRUTI_API_KEY")
+            or ""
+        )
+        ENABLE_MUSIC_API = True
+
+    if not ENABLE_MUSIC_API:
+        return None
     key = (MUSIC_API_KEY or "").strip()
     if not key:
+        print("[artistbots] no API key (set MUSIC_API_KEY or ARTISTBOTS_KEY)")
         return None
-    base = (MUSIC_API_URL or "https://artistbotsapi.bond").rstrip("/")
+    base = (MUSIC_API_URL or "https://api.artistbotsapi.bond").rstrip("/")
+    if base.lower().replace("http://", "https://") in (
+        "https://artistbotsapi.bond",
+        "https://www.artistbotsapi.bond",
+    ):
+        base = "https://api.artistbotsapi.bond"
+
     try:
         vid = extract_video_id(link) or ""
     except Exception:
         vid = ""
-    q = link if "http" in str(link) else (f"https://www.youtube.com/watch?v={vid}" if vid else str(link))
-    params = {"key": key, "api_key": key, "url": q, "type": "audio" if audio else "video"}
-    if vid:
-        params["id"] = vid
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    out_path = os.path.join(DOWNLOAD_DIR, f"{vid or 'track'}.{'m4a' if audio else 'mp4'}")
-    if aiohttp is None:
+    if not vid:
+        s = str(link).strip()
+        if re.match(r"^[\w-]{11}$", s):
+            vid = s
+    if not vid or len(vid) < 3:
+        print(f"[artistbots] invalid video id from {link!r}")
         return None
-    headers = {"X-API-Key": key, "Authorization": f"Bearer {key}", "User-Agent": "RenuMusic/1.0"}
+
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    file_ext = ".mp3" if audio else ".mp4"
+    file_path = os.path.join(DOWNLOAD_DIR, f"{vid}{file_ext}")
+    if os.path.isfile(file_path) and os.path.getsize(file_path) > 2048:
+        with open(file_path, "rb") as f:
+            head = f.read(8)
+        if head[:1] not in (b"{", b"[", b"<"):
+            return os.path.abspath(file_path)
+
+    if aiohttp is None:
+        print("[artistbots] aiohttp missing")
+        return None
+
+    params = {"url": vid, "type": "audio" if audio else "video", "api_key": key}
+    endpoint = f"{base}/download"
+    tmp_path = file_path + ".part"
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
-                f"{base}/stream",
-                params={**params, "format": "json"},
-                timeout=aiohttp.ClientTimeout(total=45),
-                headers=headers,
-            ) as resp:
-                if resp.status == 200 and "json" in (resp.headers.get("content-type") or ""):
-                    data = await resp.json(content_type=None)
-                    file_url = (
-                        data.get("url")
-                        or data.get("download")
-                        or data.get("link")
-                        or data.get("stream")
-                        or (data.get("data") or {}).get("url")
-                    )
-                    if file_url:
-                        async with session.get(file_url, timeout=aiohttp.ClientTimeout(total=180)) as fr:
-                            if fr.status == 200:
-                                body = await fr.read()
-                                if len(body) > 2048:
-                                    with open(out_path, "wb") as f:
-                                        f.write(body)
-                                    print(f"[artistbots] stream-json OK → {out_path}")
-                                    return os.path.abspath(out_path)
-            async with session.get(
-                f"{base}/download",
+                endpoint,
                 params=params,
-                timeout=aiohttp.ClientTimeout(total=180),
-                headers=headers,
-            ) as resp:
-                if resp.status == 200:
-                    body = await resp.read()
-                    if len(body) > 2048:
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        if "mpeg" in ctype or "mp3" in ctype:
-                            out_path = os.path.join(DOWNLOAD_DIR, f"{vid or 'track'}.mp3")
-                        elif "webm" in ctype:
-                            out_path = os.path.join(DOWNLOAD_DIR, f"{vid or 'track'}.webm")
-                        with open(out_path, "wb") as f:
-                            f.write(body)
-                        print(f"[artistbots] download OK → {out_path} ({len(body)} bytes)")
-                        return os.path.abspath(out_path)
-                else:
-                    err = await resp.text()
-                    print(f"[artistbots] download HTTP {resp.status}: {err[:200]}")
+                timeout=aiohttp.ClientTimeout(total=300),
+            ) as response:
+                print(f"[artistbots] GET {endpoint} status={response.status}")
+                if response.status != 200:
+                    try:
+                        print(f"[artistbots] error: {(await response.text())[:300]}")
+                    except Exception:
+                        pass
+                    return None
+                ctype = (response.headers.get("content-type") or "").lower()
+                if any(t in ctype for t in ("json", "html", "text/")):
+                    print(f"[artistbots] non-media: {(await response.text())[:300]!r}")
+                    return None
+                with open(tmp_path, "wb") as f:
+                    async for chunk in response.content.iter_chunked(256 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) < 2048:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                    return None
+                with open(tmp_path, "rb") as f:
+                    head = f.read(512).lstrip()
+                if head[:1] in (b"{", b"[", b"<") or head[:5].lower() in (b"error", b"<!doc"):
+                    print(f"[artistbots] bad payload: {head[:120]!r}")
+                    os.remove(tmp_path)
+                    return None
+                if os.path.exists(file_path):
+                    try:
+                        os.remove(file_path)
+                    except OSError:
+                        pass
+                os.replace(tmp_path, file_path)
+                mb = os.path.getsize(file_path) / (1024 * 1024)
+                print(f"[artistbots] OK {file_path} ({mb:.2f} MB)")
+                return os.path.abspath(file_path)
     except Exception as e:
-        print(f"[artistbots] fail: {e}")
-    return None
+        print(f"[artistbots] fail: {type(e).__name__}: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return None
 
 
 async def _oembed(vid: str):
