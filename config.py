@@ -13,6 +13,15 @@ API_HASH = getenv("API_HASH")
 ## Get it from @BotFather in Telegram.
 BOT_TOKEN = getenv("BOT_TOKEN")
 
+# ArtistBots download API — https://artistbotsapi.bond
+# Prefer MUSIC_API_*; SHRUTI_API_* kept as aliases
+MUSIC_API_URL = (
+    getenv("MUSIC_API_URL")
+    or getenv("SHRUTI_API_URL")
+    or "https://artistbotsapi.bond"
+).rstrip("/")
+MUSIC_API_KEY = getenv("MUSIC_API_KEY") or getenv("SHRUTI_API_KEY") or ""
+
 # Database
 MONGO_DB_URI = getenv("MONGO_DB_URI", None)
 
