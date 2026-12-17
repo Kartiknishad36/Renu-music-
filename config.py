@@ -13,22 +13,29 @@ API_HASH = getenv("API_HASH")
 ## Get it from @BotFather in Telegram.
 BOT_TOKEN = getenv("BOT_TOKEN")
 
-# ArtistBots API — official base (see ArtistXMusic sample)
-# Docs site: https://artistbotsapi.bond  |  API host: https://api.artistbotsapi.bond
-# Endpoint: GET {URL}/download?url=<video_id>&type=audio|video&api_key=<KEY>
+# BabiesIQ Music API — https://babiesiq.tech
+# API host: https://api.babiesiq.tech
+# Song:  GET {URL}/api/song?query=<id_or_query>&download=true&api=<KEY>
+# Video: GET {URL}/api/video?query=<id_or_query>&download=true&api=<KEY>
+# Response JSON: { "stream": "<url>", ... }
 MUSIC_API_URL = (
     getenv("MUSIC_API_URL")
+    or getenv("BASE_URL")
+    or getenv("BABIESIQ_API_URL")
     or getenv("ARTISTBOTS_API_URL")
     or getenv("SHRUTI_API_URL")
-    or "https://api.artistbotsapi.bond"
+    or "https://api.babiesiq.tech"
 ).rstrip("/")
 MUSIC_API_KEY = (
     getenv("MUSIC_API_KEY")
+    or getenv("API_KEY")
+    or getenv("BABIESIQ_API_KEY")
     or getenv("ARTISTBOTS_KEY")
     or getenv("SHRUTI_API_KEY")
     or ""
 )
 ENABLE_MUSIC_API = (getenv("ENABLE_API", "True") or "True").lower() in ("1", "true", "yes", "on")
+STREAM_MODE = (getenv("STREAM_MODE", "False") or "False").lower() in ("1", "true", "yes", "on")
 
 # Database
 MONGO_DB_URI = getenv("MONGO_DB_URI", None)
